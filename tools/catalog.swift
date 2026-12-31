@@ -6,13 +6,13 @@ struct Invalid: Error, CustomStringConvertible {
     init(_ message: String) { description = message }
 }
 let keys: Set<String> = ["schema", "workload", "compiler", "sample", "cpu", "os", "arch",
-                         "visible", "quota", "experiment", "allowed", "threads", "steps", "elapsed_ns"]
+                         "visible", "quota", "cpu_max", "experiment", "allowed", "threads", "steps", "elapsed_ns"]
 struct Measurement: Decodable {
     let schema: Int, workload: String, compiler: String, sample: String
-    let cpu: String, os: String, arch: String, visible: Int, quota: Double?
+    let cpu: String, os: String, arch: String, visible: Int, quota: Double?, cpu_max: String?
     let experiment: String, allowed: String, threads: Int, steps: Int, elapsed_ns: [Int]
     var hardware: String {
-        [cpu,os,arch,String(visible),quota.map { String($0) } ?? "unknown"].joined(separator: "|")
+        [cpu,os,arch,String(visible),quota.map { String($0) } ?? "unknown",cpu_max ?? "unknown"].joined(separator: "|")
     }
     var group: String {
         [workload,compiler,hardware,experiment,allowed,String(threads),String(steps)].joined(separator: "|")
@@ -32,6 +32,13 @@ struct Measurement: Decodable {
               (1...600).contains(threads), steps == (experiment == "pin" ? 120000000 : 600000000),
               (3...1000).contains(elapsed_ns.count), elapsed_ns.allSatisfy({ $0 > 0 && $0 < 86_400_000_000_000 })
         else { throw Invalid("欄位格式或數值不符規格") }
+        if let cpu_max {
+            guard match(cpu_max, #"(max|[1-9][0-9]{0,11}) [1-9][0-9]{0,11}"#) else { throw Invalid("cpu.max 格式不符") }
+            let parts = cpu_max.split(separator:" ")
+            if let amount = Double(parts[0]), let period = Double(parts[1]) {
+                guard let quota, quota <= amount / period + 1e-9 else { throw Invalid("CPU 配額超過 cpu.max") }
+            }
+        }
         if allowed == "os" {
             guard experiment == "scale" else { throw Invalid("未指定 CPU 集合只能用於 scale") }
         } else {
@@ -55,6 +62,7 @@ func build() throws {
     let batches = try fm.contentsOfDirectory(atPath:"measurements").filter { $0.hasSuffix(".jsonl") }.sorted()
     guard !batches.isEmpty else { throw Invalid("沒有量測批次") }
     var rows: [String: Measurement] = [:], medians: [String: [Double]] = [:]
+    var fastest = [String:Int]()
     var counts: [String:Int] = [:], seen = Set<String>(), machines: [String:String] = [:]
     for file in batches {
         guard file.range(of: #"^[0-9]{4}\.jsonl\z"#, options: .regularExpression) != nil else { throw Invalid("無效的批次名稱") }
@@ -73,6 +81,7 @@ func build() throws {
                 guard seen.insert(sample + "|" + m.group).inserted else { throw Invalid("同一樣本與配置不可重複") }
                 rows[m.group] = m
                 medians[m.group,default:[]].append(median(m.elapsed_ns.map(Double.init)))
+                fastest[m.group] = min(fastest[m.group] ?? Int.max, m.elapsed_ns.min()!)
                 counts[m.group,default:0] += m.elapsed_ns.count
             } catch { throw Invalid("\(file) 第 \(index+1) 列：\(error)") }
         }
@@ -84,6 +93,7 @@ func build() throws {
             "schema":m.schema, "workload":m.workload, "compiler":m.compiler,
             "cpu":m.cpu, "arch":m.arch, "os":m.os, "visible":m.visible,
             "quota": m.quota as Any? ?? NSNull(), "experiment":m.experiment,
+            "cpu_max": m.cpu_max as Any? ?? NSNull(), "best_ns":fastest[id]!,
             "allowed":m.allowed, "threads":m.threads, "steps":m.steps, "samples":samples.count,
             "runs":counts[id]!, "median_ns":center, "min_median_ns":samples.min()!,
             "max_median_ns":samples.max()!, "mad_ns":median(samples.map { abs($0-center) })
